@@ -309,3 +309,36 @@ def test_a_tensor_named_like_a_loop_induction_variable_runs_and_matches_the_eval
     GeneratedTirCallGraphModule.run_into(runtime, *arguments)
     torch.cuda.synchronize()
     torch.testing.assert_close(output.cpu(), expected)
+
+def _suffix_lands_on_another_functions_argument():
+    """`tl` takes `argument_tl`, so the real `argument_tl` is suffixed to `argument_tl_1` -- another function's name."""
+
+    class Graph(fm.Module):
+
+        def forward(self):
+            counts = fm.tensor_type("int32", (K, ))
+            vector = fm.tensor_type("float32", (K, ))
+            worker_in = self.input("argument_tl_1", counts, id="argument_tl_1")
+            doubled = fm.F.math.add(worker_in, worker_in, name="doubled")
+            self.function("worker", (worker_in, ), (doubled, ), attrs={"reusable": True, "noinline": True})
+            tl = self.input("tl", vector, id="tl")
+            real = self.input("argument_tl", vector, id="argument_tl")
+            index = self.input("index", counts, id="index")
+            called = fm.F.builtin.call(index, result_type=counts, callee="worker", name="called")
+            self.function("main", (tl, real, index), (fm.F.math.add(tl, real), called))
+
+    return Graph(dialect="high_level", stage="imported", entry="main").build()
+
+
+@pytest.mark.parametrize("build", [_two_functions_with_colliding_renames, _suffix_lands_on_another_functions_argument],
+                         ids=["rename", "suffix"])
+def test_cpp_argument_names_stay_distinct_across_functions_with_different_dtypes(tmp_path, build):
+    from flagmega.codegen.cpp.renderer import render_cpp_source_package
+
+    lowered = Compiler(CompileOptions(target="nvidia-sm90", codegen_backend="cpp")).compile(build()).module
+    render_cpp_source_package(lowered, tmp_path)
+    source = (tmp_path / "generated_kernels.cpp").read_text()
+    types = {}
+    for kind, name in re.findall(r"\b(float|int|int32_t)\s*\*\s*(argument_tl\w*)\s*[,)]", source):
+        assert types.setdefault(name, kind) == kind, f"{name} is declared as both {types[name]} and {kind}"
+    assert {"float", "int"} <= {"int" if k in ("int", "int32_t") else k for k in types.values()}

@@ -466,20 +466,23 @@ def _foreign_argument_stems(plan, function_name: str) -> set[str]:
             for index, buffer_id in enumerate(buffer_ids):
                 field = plan.buffer_map[buffer_id].field
                 suffix = field or (str(index) if len(buffer_ids) > 1 else "")
-                stems.add(_argument_stem("_".join(part for part in (value, suffix) if part)))
+                stem = _argument_stem("_".join(part for part in (value, suffix) if part))
+                # The other function may itself have moved this name to its prefixed spelling.
+                stems.update((stem, f"argument_{stem}"))
     return stems
 
 
 def _unique_argument_name(value: str, used: set[str], avoid: frozenset[str] | set[str] = frozenset(),
                           generated: frozenset[str] = frozenset()) -> str:
-    stem = _argument_stem(value)
-    renamed = False
+    original = stem = _argument_stem(value)
     if stem[0].isdigit() or keyword.iskeyword(stem) or _reserved_argument_name(stem) or stem in generated:
         stem = f"argument_{stem}"
-        renamed = True
     result = stem
     ordinal = 1
-    while result in used or (renamed and result in avoid):
+    # A spelling the argument keeps is its own; one it moved to -- by a reserved
+    # name's prefix or by a collision suffix -- must not land on another
+    # function's argument.
+    while result in used or (result != original and result in avoid):
         result = f"{stem}_{ordinal}"
         ordinal += 1
     used.add(result)
