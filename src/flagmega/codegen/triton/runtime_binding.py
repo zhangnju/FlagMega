@@ -67,6 +67,12 @@ def describe_function_runtime_binding(
     # types by name across the package, so `tl` -> `argument_tl` here would
     # merge with another function's real `argument_tl` parameter.
     foreign_names = _foreign_argument_stems(plan, name)
+    # Locals the generated code binds per module: `control.for` emits its
+    # induction variable as `<node id>_iv`. An argument spelled the same would
+    # be shadowed by it, so the call would pass the integer instead of the
+    # tensor. Only a spelling that actually collides is renamed.
+    loop_locals = frozenset(
+        _argument_stem(f"{node.id}_iv") for node in module.nodes if node.op == "control.for")
 
     def add_external(
         value: str,
@@ -100,6 +106,7 @@ def describe_function_runtime_binding(
                 "_".join(part for part in (value, suffix) if part),
                 used_names,
                 foreign_names,
+                loop_locals,
             )
             argument_by_physical[buffer.physical_id] = argument
             arguments.append({
@@ -463,10 +470,11 @@ def _foreign_argument_stems(plan, function_name: str) -> set[str]:
     return stems
 
 
-def _unique_argument_name(value: str, used: set[str], avoid: frozenset[str] | set[str] = frozenset()) -> str:
+def _unique_argument_name(value: str, used: set[str], avoid: frozenset[str] | set[str] = frozenset(),
+                          generated: frozenset[str] = frozenset()) -> str:
     stem = _argument_stem(value)
     renamed = False
-    if stem[0].isdigit() or keyword.iskeyword(stem) or _reserved_argument_name(stem):
+    if stem[0].isdigit() or keyword.iskeyword(stem) or _reserved_argument_name(stem) or stem in generated:
         stem = f"argument_{stem}"
         renamed = True
     result = stem

@@ -253,3 +253,32 @@ def test_cpp_argument_types_are_not_shared_by_a_renamed_and_a_real_name(tmp_path
     source = (tmp_path / "generated_kernels.cpp").read_text()
     pairs = {(name, kind) for kind, name in re.findall(r"\b(float|int|int32_t)\s*\*\s*(argument_tl\w*)\s*[,)]", source)}
     assert len({name for name, _ in pairs}) == 2, pairs
+
+
+def _loop_with_a_tensor_named_like_its_induction_variable():
+    from flagmega.ir.ops.core import construction_scope
+
+    b = fm.IRBuilder(dialect="high_level", stage="imported")
+    vector, index = fm.tensor_type("float32", (K, )), fm.tensor_type("int64", ())
+    iv, state, bias = (b.var(name, ty, id=name) for name, ty in
+                       (("iv", index), ("state", vector), ("bias", vector)))
+    with construction_scope(b):
+        stepped = fm.F.math.add(state, bias, name="stepped")
+    body = b.region("layer", (iv, state, bias), (stepped, ), iter_count=1)
+    value, loop_iv = b.var("value", vector, id="value"), b.var("loop_iv", vector, id="loop_iv")
+    with construction_scope(b):
+        lower, upper, step = (fm.F.builtin.scalar_const(index, n, name=name)
+                              for name, n in (("lower", 0), ("upper", 3), ("step", 1)))
+        loop = fm.F.control.for_loop(lower, upper, step, value, body=body, captures=(loop_iv, ), name="loop")
+        output = fm.F.tensors.get_item(loop, 0, name="output")
+    b.function("main", (value, loop_iv), (output, ))
+    return b.build(entry="main")
+
+
+@pytest.mark.parametrize("target", ["nvidia-sm90", "amd-gfx1201"])
+def test_an_argument_named_like_a_loop_induction_variable_is_renamed(tmp_path, target):
+    _, path = _artifact(tmp_path, _loop_with_a_tensor_named_like_its_induction_variable(), target)
+    source = (path / "generated_kernels.py").read_text()
+    assert "loop_iv" in source  # the induction variable is still generated
+    assert "argument_loop_iv" in _parameters(source)
+    assert "loop_iv" not in _parameters(source)
