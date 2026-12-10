@@ -282,3 +282,30 @@ def test_an_argument_named_like_a_loop_induction_variable_is_renamed(tmp_path, t
     assert "loop_iv" in source  # the induction variable is still generated
     assert "argument_loop_iv" in _parameters(source)
     assert "loop_iv" not in _parameters(source)
+
+
+@pytest.mark.gpu
+def test_a_tensor_named_like_a_loop_induction_variable_runs_and_matches_the_evaluator(tmp_path):
+    torch = pytest.importorskip("torch")
+    from flagmega.evaluator import DictWeightResolver, TorchEvaluator
+    from flagmega.runtime import load
+    from flagmega.runtime.module import GeneratedTirCallGraphModule
+
+    target = _executable_target(torch)
+    if target is None:
+        pytest.skip("requires an NVIDIA SM90/SM120 or AMD gfx1201/gfx1100 GPU")
+    module = _loop_with_a_tensor_named_like_its_induction_variable()
+    generator = torch.Generator().manual_seed(7)
+    values = {"value": torch.randn(K, generator=generator), "loop_iv": torch.randn(K, generator=generator)}
+    expected = TorchEvaluator(DictWeightResolver({})).run(module, values)[0]
+    torch.testing.assert_close(expected, values["value"] + 3 * values["loop_iv"])
+    _, path = _artifact(tmp_path, module, target)
+    runtime = load(path, device="cuda:0")
+    output = torch.full((K, ), float("nan"), device="cuda")
+    device_values = {key: value.cuda() for key, value in values.items()}
+    arguments = tuple(output if spec["role"] == "result" else device_values[spec["value"]]
+                      for spec in runtime.external_arguments)
+    GeneratedTirCallGraphModule.prepare(runtime, *arguments)
+    GeneratedTirCallGraphModule.run_into(runtime, *arguments)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(output.cpu(), expected)
