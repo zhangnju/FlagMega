@@ -398,3 +398,85 @@ def test_cpp_pool_names_stay_distinct_from_external_argument_names(tmp_path):
     for kind, name in re.findall(r"\b(unsigned char|float|int)\s*\*\s*(\w+)\s*[,)]", source):
         assert types.setdefault(name, kind) == kind, f"{name} is declared as both {types[name]} and {kind}"
     assert "unsigned char" in types.values(), "the case no longer needs a workspace pool"
+
+
+def _names_that_differ_only_in_case():
+    """`x` and `X` lowercase to the same spelling; the two functions give it different dtypes."""
+
+    class Graph(fm.Module):
+
+        def forward(self):
+            counts = fm.tensor_type("int32", (K, ))
+            formal = self.input("X", counts, id="X")
+            doubled = fm.F.math.add(formal, formal, name="doubled")
+            self.function("worker", (formal, ), (doubled, ), attrs={"reusable": True, "noinline": True})
+            value = self.input("x", fm.tensor_type("float32", (K, )), id="x")
+            index = self.input("index", counts, id="index")
+            called = fm.F.builtin.call(index, result_type=counts, callee="worker", name="called")
+            self.function("main", (value, index), (fm.F.math.add(value, value), called))
+
+    return Graph(dialect="high_level", stage="imported", entry="main").build()
+
+
+# Names that collide after sanitizing, with the reserved, generated and suffixed spellings of this module.
+_ADVERSARIAL_NAMES = ("tl", "Tl", "tle", "argument_tl", "Argument_tl", "argument_tl_1", "argument_tl_2", "workspace",
+                      "Workspace", "workspace_1", "workspace_2", "rdata", "Rdata", "device_dptr", "shard_x",
+                      "argument_shard_x", "loop_iv", "x", "x_1", "X", "float", "argument_float", "new", "ftt_source",
+                      "1abc", "a-b", "a_b")
+
+
+def _random_names_graph(seed):
+    import random
+
+    rng = random.Random(seed)
+    pool = list(_ADVERSARIAL_NAMES)
+    rng.shuffle(pool)
+    take = iter(pool)
+
+    class Graph(fm.Module):
+
+        def forward(self):
+            workers = []
+            for index in range(rng.randint(1, 2)):
+                ty = fm.tensor_type(rng.choice(("float32", "int32")), (K, ))
+                formals = [self.input(name, ty, id=name) for name in (next(take) for _ in range(rng.randint(1, 2)))]
+                total = fm.F.math.add(formals[0], formals[-1], name=f"worker{index}_total")
+                self.function(f"worker{index}", tuple(formals), (total, ), attrs={"reusable": True, "noinline": True})
+                workers.append((f"worker{index}", ty, len(formals)))
+            inputs, outputs = [], []
+            for callee, ty, count in workers:
+                arguments = []
+                for position in range(count):
+                    name = next(take, f"extra_{callee}_{position}")
+                    arguments.append(self.input(name, ty, id=name))
+                inputs.extend(arguments)
+                current = arguments[0]
+                for repeat in range(rng.randint(1, 2)):
+                    current = fm.F.builtin.call(*(arguments if repeat == 0 else (current, ) * count), result_type=ty,
+                                                callee=callee, name=f"{callee}_call{repeat}")
+                outputs.append(current)
+            self.function("main", tuple(inputs), tuple(outputs))
+
+    return Graph(dialect="high_level", stage="imported", entry="main").build()
+
+
+def _assert_one_type_per_cpp_name(tmp_path, module):
+    from flagmega.codegen.cpp.renderer import render_cpp_source_package
+
+    lowered = Compiler(CompileOptions(target="nvidia-sm90", codegen_backend="cpp")).compile(module).module
+    render_cpp_source_package(lowered, tmp_path)
+    types = {}
+    for kind, name in re.findall(r"\b(unsigned char|float|int|int32_t)\s*\*\s*(\w+)\s*[,)]",
+                                 (tmp_path / "generated_kernels.cpp").read_text()):
+        kind = "int" if kind == "int32_t" else kind
+        assert types.setdefault(name, kind) == kind, f"{name} is declared as both {types[name]} and {kind}"
+
+
+def test_cpp_names_that_differ_only_in_case_are_not_shared_across_dtypes(tmp_path):
+    _assert_one_type_per_cpp_name(tmp_path, _names_that_differ_only_in_case())
+
+
+# The first five failed on earlier revisions of the allocator; the rest are ordinary draws.
+@pytest.mark.parametrize("seed", [5135, 5046, 5171, 5186, 5063, 1, 2, 3])
+def test_cpp_argument_names_keep_one_type_for_adversarial_names(tmp_path, seed):
+    _assert_one_type_per_cpp_name(tmp_path, _random_names_graph(seed))

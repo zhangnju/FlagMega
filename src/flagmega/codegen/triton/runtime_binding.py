@@ -451,15 +451,21 @@ def _moved_stem(stem: str, generated: frozenset[str] = frozenset()) -> str | Non
     return None
 
 
-def _external_argument_candidates(plan, function_name: str) -> list[tuple[tuple[str, str, int], str]]:
+def _external_argument_candidates(
+    plan, function_name: str
+) -> list[tuple[tuple[str, str, int], str, tuple[str, str]]]:
     """Each buffer of a function that gets its own runtime argument, with the spelling it asks for.
+
+    The third element is the buffer's element type and storage, which is what
+    decides the C++ parameter type: two arguments may share a name only if it
+    matches.
 
     Pool storage has no argument of its own and a buffer aliasing an earlier
     one shares that one's argument, so neither appears here.
     """
     function_plan = plan.function_map[function_name]
     seen_physical: set[str] = set()
-    candidates: list[tuple[tuple[str, str, int], str]] = []
+    candidates: list[tuple[tuple[str, str, int], str, tuple[str, str]]] = []
     for role, entries in (("parameter", function_plan.parameters), ("result", function_plan.outputs)):
         for value, buffer_ids in entries:
             for index, buffer_id in enumerate(buffer_ids):
@@ -468,7 +474,11 @@ def _external_argument_candidates(plan, function_name: str) -> list[tuple[tuple[
                     continue
                 seen_physical.add(buffer.physical_id)
                 suffix = buffer.field or (str(index) if len(buffer_ids) > 1 else "")
-                candidates.append(((role, value, index), _argument_stem("_".join(p for p in (value, suffix) if p))))
+                candidates.append((
+                    (role, value, index),
+                    _argument_stem("_".join(p for p in (value, suffix) if p)),
+                    (str(buffer.dtype.value), str(buffer.storage)),
+                ))
     return candidates
 
 
@@ -497,11 +507,17 @@ def _package_argument_names(
         _argument_stem(f"{node.id}_iv") for node in module.nodes if node.op == "control.for")
     names: dict[str, dict[tuple[str, str, int], str]] = {}
     pending: list[tuple[str, tuple[str, str, int], str]] = []
+    # What each kept spelling stands for. Functions share a spelling only when
+    # it stands for the same element type and storage; a name that differs only
+    # in case (`x` and `X`) lowercases to the same spelling at another type.
+    owner: dict[str, tuple[str, str]] = {}
     for function_name in plan.function_map:
         kept = names[function_name] = {}
         used: set[str] = set()
-        for key, stem in _external_argument_candidates(plan, function_name):
-            if _moved_stem(stem, loop_locals) is None and stem not in used and stem not in {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}:
+        for key, stem, signature in _external_argument_candidates(plan, function_name):
+            if (_moved_stem(stem, loop_locals) is None and stem not in used
+                    and stem not in {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}
+                    and owner.setdefault(stem, signature) == signature):
                 kept[key] = stem
                 used.add(stem)
                 taken.add(stem)
