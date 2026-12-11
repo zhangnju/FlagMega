@@ -62,17 +62,9 @@ def describe_function_runtime_binding(
     arguments: list[dict[str, object]] = []
     value_bindings: list[dict[str, object]] = []
     used_names: set[str] = {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}
-    # Spellings other functions of the package use for their own arguments. A
-    # renamed reserved name must not land on one: the C++ backend keys argument
-    # types by name across the package, so `tl` -> `argument_tl` here would
-    # merge with another function's real `argument_tl` parameter.
-    foreign_names = _foreign_argument_stems(plan, name)
-    # Locals the generated code binds per module: `control.for` emits its
-    # induction variable as `<node id>_iv`. An argument spelled the same would
-    # be shadowed by it, so the call would pass the integer instead of the
-    # tensor. Only a spelling that actually collides is renamed.
-    loop_locals = frozenset(
-        _argument_stem(f"{node.id}_iv") for node in module.nodes if node.op == "control.for")
+    # Final names come from one package-wide allocation, because the C++
+    # backend keys argument types by name across every function.
+    final_names = _package_argument_names(plan, module)[name]
 
     def add_external(
         value: str,
@@ -102,12 +94,8 @@ def describe_function_runtime_binding(
                 })
                 continue
             suffix = buffer.field or (str(index) if len(buffer_ids) > 1 else "")
-            argument = _unique_argument_name(
-                "_".join(part for part in (value, suffix) if part),
-                used_names,
-                foreign_names,
-                loop_locals,
-            )
+            argument = final_names[(role, value, index)]
+            used_names.add(argument)
             argument_by_physical[buffer.physical_id] = argument
             arguments.append({
                 "name":
@@ -457,32 +445,79 @@ def _argument_stem(value: str) -> str:
     return stem or "argument"
 
 
-def _foreign_argument_stems(plan, function_name: str) -> set[str]:
-    stems: set[str] = set()
-    for name, function_plan in plan.function_map.items():
-        if name == function_name:
-            continue
-        for value, buffer_ids in (*function_plan.parameters, *function_plan.outputs):
-            for index, buffer_id in enumerate(buffer_ids):
-                field = plan.buffer_map[buffer_id].field
-                suffix = field or (str(index) if len(buffer_ids) > 1 else "")
-                stem = _argument_stem("_".join(part for part in (value, suffix) if part))
-                # The other function may itself have moved this name to its prefixed spelling.
-                stems.update((stem, f"argument_{stem}"))
-    return stems
-
-
-def _unique_argument_name(value: str, used: set[str], avoid: frozenset[str] | set[str] = frozenset(),
-                          generated: frozenset[str] = frozenset()) -> str:
-    original = stem = _argument_stem(value)
+def _moved_stem(stem: str, generated: frozenset[str] = frozenset()) -> str | None:
+    """The spelling a name must move to when generated code binds or forbids it."""
     if stem[0].isdigit() or keyword.iskeyword(stem) or _reserved_argument_name(stem) or stem in generated:
-        stem = f"argument_{stem}"
-    result = stem
-    ordinal = 1
-    # A spelling the argument keeps is its own; one it moved to -- by a reserved
-    # name's prefix or by a collision suffix -- must not land on another
-    # function's argument.
-    while result in used or (result != original and result in avoid):
+        return f"argument_{stem}"
+    return None
+
+
+def _external_argument_candidates(plan, function_name: str) -> list[tuple[tuple[str, str, int], str]]:
+    """Each buffer of a function that gets its own runtime argument, with the spelling it asks for.
+
+    Pool storage has no argument of its own and a buffer aliasing an earlier
+    one shares that one's argument, so neither appears here.
+    """
+    function_plan = plan.function_map[function_name]
+    seen_physical: set[str] = set()
+    candidates: list[tuple[tuple[str, str, int], str]] = []
+    for role, entries in (("parameter", function_plan.parameters), ("result", function_plan.outputs)):
+        for value, buffer_ids in entries:
+            for index, buffer_id in enumerate(buffer_ids):
+                buffer = plan.buffer_map[buffer_id]
+                if _is_runtime_pool_storage(plan, buffer.storage) or buffer.physical_id in seen_physical:
+                    continue
+                seen_physical.add(buffer.physical_id)
+                suffix = buffer.field or (str(index) if len(buffer_ids) > 1 else "")
+                candidates.append(((role, value, index), _argument_stem("_".join(p for p in (value, suffix) if p))))
+    return candidates
+
+
+def _package_argument_names(plan, module: IRModule) -> dict[str, dict[tuple[str, str, int], str]]:
+    """Assign every function's runtime-argument names in one pass.
+
+    The C++ backend keeps one parameter type per argument name across the whole
+    package, so a name an argument is moved to -- by the reserved-name prefix or
+    by a collision suffix -- has to be unique package-wide, not just within its
+    own function. A name that needs no move keeps its spelling, and several
+    functions may share it. Names that move are assigned afterwards, so they
+    can only land on a name nothing else uses.
+    """
+    taken = {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS, *plan.memory_space_map}
+    # A `control.for` emits its induction variable as the local `<node id>_iv`.
+    # An argument spelled the same would be shadowed by it, so the call would
+    # pass the integer instead of the tensor. Only a colliding spelling moves.
+    loop_locals = frozenset(
+        _argument_stem(f"{node.id}_iv") for node in module.nodes if node.op == "control.for")
+    names: dict[str, dict[tuple[str, str, int], str]] = {}
+    pending: list[tuple[str, tuple[str, str, int], str]] = []
+    for function_name in plan.function_map:
+        kept = names[function_name] = {}
+        used: set[str] = set()
+        for key, stem in _external_argument_candidates(plan, function_name):
+            if _moved_stem(stem, loop_locals) is None and stem not in used and stem not in {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}:
+                kept[key] = stem
+                used.add(stem)
+                taken.add(stem)
+            else:
+                pending.append((function_name, key, stem))
+    for function_name, key, stem in pending:
+        base = _moved_stem(stem, loop_locals) or stem
+        result, ordinal = base, 1
+        while result in taken:
+            result = f"{base}_{ordinal}"
+            ordinal += 1
+        taken.add(result)
+        names[function_name][key] = result
+    return names
+
+
+def _unique_argument_name(value: str, used: set[str]) -> str:
+    """A pool name unique within its function."""
+    stem = _argument_stem(value)
+    stem = _moved_stem(stem) or stem
+    result, ordinal = stem, 1
+    while result in used:
         result = f"{stem}_{ordinal}"
         ordinal += 1
     used.add(result)

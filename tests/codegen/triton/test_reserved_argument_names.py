@@ -330,8 +330,31 @@ def _suffix_lands_on_another_functions_argument():
     return Graph(dialect="high_level", stage="imported", entry="main").build()
 
 
-@pytest.mark.parametrize("build", [_two_functions_with_colliding_renames, _suffix_lands_on_another_functions_argument],
-                         ids=["rename", "suffix"])
+def _both_functions_suffix_to_the_same_name():
+    """Each function independently reaches `argument_tl_1`: `main` to dodge `worker`'s name, `worker` to dedupe."""
+
+    class Graph(fm.Module):
+
+        def forward(self):
+            counts = fm.tensor_type("int32", (K, ))
+            first = self.input("argument_tl", counts, id="argument_tl")
+            second = self.input("Argument_tl", counts, id="Argument_tl")
+            summed = fm.F.math.add(first, second, name="summed")
+            self.function("worker", (first, second), (summed, ), attrs={"reusable": True, "noinline": True})
+            tl = self.input("tl", fm.tensor_type("float32", (K, )), id="tl")
+            left = self.input("left", counts, id="left")
+            right = self.input("right", counts, id="right")
+            called = fm.F.builtin.call(left, right, result_type=counts, callee="worker", name="called")
+            self.function("main", (tl, left, right), (fm.F.math.add(tl, tl), called))
+
+    return Graph(dialect="high_level", stage="imported", entry="main").build()
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_two_functions_with_colliding_renames, _suffix_lands_on_another_functions_argument,
+     _both_functions_suffix_to_the_same_name],
+    ids=["rename", "suffix", "shared_suffix"])
 def test_cpp_argument_names_stay_distinct_across_functions_with_different_dtypes(tmp_path, build):
     from flagmega.codegen.cpp.renderer import render_cpp_source_package
 
