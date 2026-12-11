@@ -63,7 +63,7 @@ def describe_function_runtime_binding(
     value_bindings: list[dict[str, object]] = []
     # Final names come from one package-wide allocation, because the C++
     # backend keys argument types by name across every function.
-    argument_names, pool_names = _package_argument_names(plan)
+    argument_names, pool_names = _package_argument_names(plan, module)
     final_names = argument_names[name]
 
     def add_external(
@@ -484,6 +484,7 @@ def _external_argument_candidates(
 
 def _package_argument_names(
     plan,
+    module: IRModule,
 ) -> tuple[dict[str, dict[tuple[str, str, int], str]], dict[str, str]]:
     """Assign every function's runtime-argument and pool names in one pass.
 
@@ -504,6 +505,12 @@ def _package_argument_names(
     taken = {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}
     pool_stems = frozenset(
         _argument_stem(storage) for storage in plan.memory_space_map if _is_runtime_pool_storage(plan, storage))
+    # A `control.for` emits its induction variable as the local `<node id>_iv`.
+    # An argument spelled the same would be shadowed by it, so the call would
+    # pass the integer instead of the tensor. Only a colliding spelling moves.
+    loop_locals = frozenset(
+        _argument_stem(f"{node.id}_iv") for node in module.nodes if node.op == "control.for")
+    generated = pool_stems | loop_locals
     names: dict[str, dict[tuple[str, str, int], str]] = {}
     pending: list[tuple[str, tuple[str, str, int], str]] = []
     # What each kept spelling stands for. Functions share a spelling only when
@@ -514,7 +521,7 @@ def _package_argument_names(
         kept = names[function_name] = {}
         used: set[str] = set()
         for key, stem, signature in _external_argument_candidates(plan, function_name):
-            if (_moved_stem(stem, pool_stems) is None and stem not in used
+            if (_moved_stem(stem, generated) is None and stem not in used
                     and stem not in {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}
                     and owner.setdefault(stem, signature) == signature):
                 kept[key] = stem
@@ -523,7 +530,7 @@ def _package_argument_names(
             else:
                 pending.append((function_name, key, stem))
     for function_name, key, stem in pending:
-        base = _moved_stem(stem, pool_stems) or stem
+        base = _moved_stem(stem, generated) or stem
         result, ordinal = base, 1
         while result in taken:
             result = f"{base}_{ordinal}"
