@@ -541,3 +541,58 @@ def test_cpp_native_program_argument_names_keep_one_type(tmp_path, seed, monkeyp
     monkeypatch.setattr(programs, "describe_cpp_programs", lambda *a, **k: native.append(1) or describe(*a, **k))
     _assert_one_type_per_cpp_name(tmp_path, _random_native_program_graph(seed))
     assert native, "the graph no longer reaches the native program path"
+
+
+def _pool_names_by_function(lowered):
+    from flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+
+    return {function: [(pool["name"], pool["storage"])
+                       for pool in describe_function_runtime_binding(lowered, function_name=function)["pools"]]
+            for function in lowered.function_map}
+
+
+@pytest.mark.parametrize("target", ["nvidia-sm90", "nvidia-sm120", "amd-gfx1201"])
+def test_a_runtime_pool_keeps_its_storage_name_when_an_argument_is_spelled_like_it(tmp_path, target):
+    # Kernel templates, the paged-attention mesh validator and the IQ4 call-graph entry read the pool
+    # as `workspace` / `rdata` literally, so it must not be moved to a suffix by a user's argument.
+    lowered, path = _artifact(tmp_path, _pool_name_meets_an_external_name(), target)
+    pools = [pool for function in _pool_names_by_function(lowered).values() for pool in function]
+    assert ("workspace", "workspace") in pools
+    assert all(name == storage for name, storage in pools), pools
+    source = (path / "generated_kernels.py").read_text()
+    assert "workspace" in _parameters(source)
+    assert {"argument_workspace", "workspace_1"} <= _parameters(source)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 5])
+def test_pool_names_equal_storage_names_for_adversarial_names(seed):
+    lowered = Compiler(CompileOptions(target="nvidia-sm90")).compile(_random_names_graph(seed)).module
+    for function, pools in _pool_names_by_function(lowered).items():
+        assert all(name == storage for name, storage in pools), (function, pools)
+
+
+@pytest.mark.gpu
+def test_a_workspace_pool_beside_arguments_spelled_like_it_runs_and_matches_the_evaluator(tmp_path):
+    torch = pytest.importorskip("torch")
+    from flagmega.evaluator import DictWeightResolver, TorchEvaluator
+    from flagmega.runtime import load
+    from flagmega.runtime.module import GeneratedTirCallGraphModule
+
+    target = _executable_target(torch)
+    if target is None:
+        pytest.skip("requires an NVIDIA SM90/SM120 or AMD gfx1201/gfx1100 GPU")
+    module = _pool_name_meets_an_external_name()
+    generator = torch.Generator().manual_seed(11)
+    values = {"workspace": torch.randn(K, generator=generator), "Workspace": torch.randn(K, generator=generator)}
+    expected = TorchEvaluator(DictWeightResolver({})).run(module, values)[0]
+    torch.testing.assert_close(expected, 4 * (values["workspace"] + values["Workspace"]))
+    _, path = _artifact(tmp_path, module, target)
+    runtime = load(path, device="cuda:0")
+    output = torch.full((K, ), float("nan"), device="cuda")
+    device_values = {key: value.cuda() for key, value in values.items()}
+    arguments = tuple(output if spec["role"] == "result" else device_values[spec["value"]]
+                      for spec in runtime.external_arguments)
+    GeneratedTirCallGraphModule.prepare(runtime, *arguments)
+    GeneratedTirCallGraphModule.run_into(runtime, *arguments)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(output.cpu(), expected)
