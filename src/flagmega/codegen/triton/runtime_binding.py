@@ -61,10 +61,10 @@ def describe_function_runtime_binding(
     argument_by_physical: dict[str, str] = {}
     arguments: list[dict[str, object]] = []
     value_bindings: list[dict[str, object]] = []
-    used_names: set[str] = {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}
     # Final names come from one package-wide allocation, because the C++
     # backend keys argument types by name across every function.
-    final_names = _package_argument_names(plan, module)[name]
+    argument_names, pool_names = _package_argument_names(plan, module)
+    final_names = argument_names[name]
 
     def add_external(
         value: str,
@@ -95,7 +95,6 @@ def describe_function_runtime_binding(
                 continue
             suffix = buffer.field or (str(index) if len(buffer_ids) > 1 else "")
             argument = final_names[(role, value, index)]
-            used_names.add(argument)
             argument_by_physical[buffer.physical_id] = argument
             arguments.append({
                 "name":
@@ -176,7 +175,7 @@ def describe_function_runtime_binding(
         if storage != "rdata" and physical_scope_count != 1 and name == module.entry:
             scope_nbytes = block_scope_stride(module, space.sharing_scope, scope_nbytes)
         scope_count = physical_scope_count if name == module.entry else 1
-        pool_name = _unique_argument_name(storage, used_names)
+        pool_name = pool_names[storage]
         pool = {
             "name": pool_name,
             "storage": storage,
@@ -473,8 +472,11 @@ def _external_argument_candidates(plan, function_name: str) -> list[tuple[tuple[
     return candidates
 
 
-def _package_argument_names(plan, module: IRModule) -> dict[str, dict[tuple[str, str, int], str]]:
-    """Assign every function's runtime-argument names in one pass.
+def _package_argument_names(
+    plan,
+    module: IRModule,
+) -> tuple[dict[str, dict[tuple[str, str, int], str]], dict[str, str]]:
+    """Assign every function's runtime-argument and pool names in one pass.
 
     The C++ backend keeps one parameter type per argument name across the whole
     package, so a name an argument is moved to -- by the reserved-name prefix or
@@ -482,8 +484,12 @@ def _package_argument_names(plan, module: IRModule) -> dict[str, dict[tuple[str,
     own function. A name that needs no move keeps its spelling, and several
     functions may share it. Names that move are assigned afterwards, so they
     can only land on a name nothing else uses.
+
+    A runtime pool is an argument too, and its type (a byte pointer) differs
+    from an external's, so each pool storage gets one package-wide name chosen
+    the same way. Every function that uses the storage then agrees on it.
     """
-    taken = {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS, *plan.memory_space_map}
+    taken = {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}
     # A `control.for` emits its induction variable as the local `<node id>_iv`.
     # An argument spelled the same would be shadowed by it, so the call would
     # pass the integer instead of the tensor. Only a colliding spelling moves.
@@ -509,19 +515,19 @@ def _package_argument_names(plan, module: IRModule) -> dict[str, dict[tuple[str,
             ordinal += 1
         taken.add(result)
         names[function_name][key] = result
-    return names
-
-
-def _unique_argument_name(value: str, used: set[str]) -> str:
-    """A pool name unique within its function."""
-    stem = _argument_stem(value)
-    stem = _moved_stem(stem) or stem
-    result, ordinal = stem, 1
-    while result in used:
-        result = f"{stem}_{ordinal}"
-        ordinal += 1
-    used.add(result)
-    return result
+    pools: dict[str, str] = {}
+    for storage in sorted(plan.memory_space_map):
+        if not _is_runtime_pool_storage(plan, storage):
+            continue
+        base = _argument_stem(storage)
+        base = _moved_stem(base) or base
+        result, ordinal = base, 1
+        while result in taken:
+            result = f"{base}_{ordinal}"
+            ordinal += 1
+        taken.add(result)
+        pools[storage] = result
+    return names, pools
 
 
 __all__ = [

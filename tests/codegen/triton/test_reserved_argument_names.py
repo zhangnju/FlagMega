@@ -365,3 +365,36 @@ def test_cpp_argument_names_stay_distinct_across_functions_with_different_dtypes
     for kind, name in re.findall(r"\b(float|int|int32_t)\s*\*\s*(argument_tl\w*)\s*[,)]", source):
         assert types.setdefault(name, kind) == kind, f"{name} is declared as both {types[name]} and {kind}"
     assert {"float", "int"} <= {"int" if k in ("int", "int32_t") else k for k in types.values()}
+
+
+def _pool_name_meets_an_external_name():
+    """The implicit `workspace` pool of `main` must not take `workspace_1`, the formal of `worker`."""
+
+    class Graph(fm.Module):
+
+        def forward(self):
+            vector = fm.tensor_type("float32", (K, ))
+            formal = self.input("workspace_1", vector, id="workspace_1")
+            scaled = fm.F.math.add(formal, formal, name="scaled")
+            self.function("worker", (formal, ), (scaled, ), attrs={"reusable": True, "noinline": True})
+            first = self.input("workspace", vector, id="workspace")
+            second = self.input("Workspace", vector, id="Workspace")
+            total = fm.F.math.add(first, second, name="total")
+            once = fm.F.builtin.call(total, result_type=vector, callee="worker", name="once")
+            twice = fm.F.builtin.call(once, result_type=vector, callee="worker", name="twice")
+            self.function("main", (first, second), (twice, ))
+
+    return Graph(dialect="high_level", stage="imported", entry="main").build()
+
+
+def test_cpp_pool_names_stay_distinct_from_external_argument_names(tmp_path):
+    from flagmega.codegen.cpp.renderer import render_cpp_source_package
+
+    lowered = Compiler(CompileOptions(target="nvidia-sm90", codegen_backend="cpp")).compile(
+        _pool_name_meets_an_external_name()).module
+    render_cpp_source_package(lowered, tmp_path)
+    source = (tmp_path / "generated_kernels.cpp").read_text()
+    types = {}
+    for kind, name in re.findall(r"\b(unsigned char|float|int)\s*\*\s*(\w+)\s*[,)]", source):
+        assert types.setdefault(name, kind) == kind, f"{name} is declared as both {types[name]} and {kind}"
+    assert "unsigned char" in types.values(), "the case no longer needs a workspace pool"
