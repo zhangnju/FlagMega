@@ -596,3 +596,61 @@ def test_a_workspace_pool_beside_arguments_spelled_like_it_runs_and_matches_the_
     GeneratedTirCallGraphModule.run_into(runtime, *arguments)
     torch.cuda.synchronize()
     torch.testing.assert_close(output.cpu(), expected)
+
+
+@pytest.fixture
+def renamed_pools(monkeypatch):
+    """Give every runtime pool a name other than its storage's, to find code that reads the literal spelling."""
+    from flagmega.codegen.triton import runtime_binding
+
+    allocate = runtime_binding._package_argument_names
+
+    def renamed(*args, **kwargs):
+        names, pools = allocate(*args, **kwargs)
+        return names, {storage: f"{storage}_pool" for storage in pools}
+
+    monkeypatch.setattr(runtime_binding, "_package_argument_names", renamed)
+
+
+@pytest.mark.parametrize("target", ["nvidia-sm90", "nvidia-sm120", "amd-gfx1201"])
+def test_generated_triton_follows_the_pool_name_runtime_binding_assigned(tmp_path, target, renamed_pools):
+    lowered, path = _artifact(tmp_path, _pool_name_meets_an_external_name(), target)
+    pools = [pool for function in _pool_names_by_function(lowered).values() for pool in function]
+    assert ("workspace_pool", "workspace") in pools
+    parameters = _parameters((path / "generated_kernels.py").read_text())
+    assert {"workspace_pool", "argument_workspace"} <= parameters
+
+
+@pytest.mark.parametrize("target", ["nvidia-sm90", "nvidia-sm120"])
+def test_package_descriptor_names_each_pool_by_its_assigned_argument(target, renamed_pools):
+    from flagmega.codegen.triton.tir_package import describe_tir_package
+
+    lowered = Compiler(CompileOptions(target=target)).compile(_pool_name_meets_an_external_name()).module
+    descriptor = describe_tir_package(lowered)
+    assert descriptor["pool_arguments"] == {"workspace": "workspace_pool"}
+    calls = [call for program in descriptor.get("programs", ()) for call in program["render_calls"]]
+    calls += list(descriptor.get("render_calls", ()))
+    assert calls and all(call["pool_arguments"].get("workspace", "workspace_pool") == "workspace_pool" for call in calls)
+    assert any(call["pool_arguments"] for call in calls)
+
+
+@pytest.mark.parametrize("argument", ["workspace", "workspace_pool", "scratch_7"])
+def test_paged_attention_mesh_identifies_the_workspace_pool_by_storage_not_by_spelling(argument):
+    from flagmega.codegen.triton.paged_attention_mesh import _workspace_view
+
+    binding = {"runtime_argument": argument,
+               "abi": {"memory_sharing_scope": "chip", "storage": "workspace", "pool_byte_offset": 64,
+                       "scalar_dtype": "float32", "scalar_itemsize": 4, "scalar_lane_count": 1,
+                       "alignment_bytes": 16}}
+    assert _workspace_view(binding, "float32", 1, 8) == (64, 64 + 8 * 4)
+    other_storage = {**binding, "abi": {**binding["abi"], "storage": "rdata"}}
+    with pytest.raises(Exception, match="CHIP workspace view"):
+        _workspace_view(other_storage, "float32", 1, 8)
+    unnamed = {**binding, "runtime_argument": None}
+    with pytest.raises(Exception):
+        _workspace_view(unnamed, "float32", 1, 8)
+
+
+@pytest.mark.gpu
+def test_a_renamed_workspace_pool_runs_and_matches_the_evaluator(tmp_path, renamed_pools):
+    test_a_workspace_pool_beside_arguments_spelled_like_it_runs_and_matches_the_evaluator(tmp_path)

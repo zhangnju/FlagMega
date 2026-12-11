@@ -128,7 +128,7 @@ def {{ call.symbol }}__producer_prefetch{{ nw }}({{ (call.pipeline_producer_para
 {% filter indent(4, true) %}
 {% if call.cross_layers | default(0) %}
 {% if call.cross_trace %}
-    _TRACE = {{ "_prefetch_progress" if call.cross_lookahead_rows | default(0) or call.no_shared_staging | default(false) else "workspace + " ~ call.cross_trace_base }}
+    _TRACE = {{ "_prefetch_progress" if call.cross_lookahead_rows | default(0) or call.no_shared_staging | default(false) else call.pool_arguments.workspace ~ " + " ~ call.cross_trace_base }}
 {% endif %}
 {% endif %}
     lane = gpu.set_layout(tl.arange(0,{{ nw*32 }}), gpu.BlockEncoding([1],[32],[{{ nw }}],[0]))
@@ -314,7 +314,7 @@ def {{ call.symbol }}__dq(S, layer):
 def {{ call.symbol }}__producer{% if call.producer_warps == 2 %}_{{ "gate" if producer_bank == 0 else "up" }}{% endif %}({{ (call.pipeline_producer_parameters + (call.signature,) + (('_prefetch_progress',) if call.bounded_prefetch | default(false) else ())) | join(', ') }}):
 {% if call.no_shared_staging | default(false) %}
 {% if call.no_shared_trace | default(false) %}
-    {{ call.symbol }}__role_stamp(workspace,1,0)
+    {{ call.symbol }}__role_stamp({{ call.pool_arguments.workspace }},1,0)
 {% endif %}
 {% if call.continuous_stream | default(false) %}
     # Follow the consumer's two-slot CTA mailbox. No weight slot or copy.
@@ -395,7 +395,7 @@ def {{ call.symbol }}__producer{% if call.producer_warps == 2 %}_{{ "gate" if pr
         tl.inline_asm_elementwise('{ .reg .pred p; setp.ne.u32 p,$1,0; @p prefetch.global.L2 [$2]; mov.u32 $0,0; }',constraints='=r,r,l',args=[lane<22,ptr],dtype=tl.int32,is_pure=False,pack=1)
 {% endfor %}
 {% if call.no_shared_trace | default(false) %}
-    {{ call.symbol }}__role_stamp(workspace,1,1)
+    {{ call.symbol }}__role_stamp({{ call.pool_arguments.workspace }},1,1)
 {% endif %}
 {% endif %}
 {% else %}
@@ -412,7 +412,7 @@ def {{ call.symbol }}__producer{% if call.producer_warps == 2 %}_{{ "gate" if pr
 {% filter indent(4, true) %}
 {% if call.cross_layers | default(0) %}
 {% if call.cross_trace %}
-    _TRACE = {{ "_prefetch_progress" if call.cross_lookahead_rows | default(0) or call.no_shared_staging | default(false) else "workspace + " ~ call.cross_trace_base }}
+    _TRACE = {{ "_prefetch_progress" if call.cross_lookahead_rows | default(0) or call.no_shared_staging | default(false) else call.pool_arguments.workspace ~ " + " ~ call.cross_trace_base }}
 {% endif %}
 {% endif %}
     tl.inline_asm_elementwise('setmaxnreg.dec.sync.aligned.u32 24; bar.sync 2,128; mov.u32 $0,0;',constraints='=r',args=[],dtype=tl.int32,is_pure=False,pack=1)
@@ -976,7 +976,7 @@ def {{ call.symbol }}__producer{% if call.producer_warps == 2 %}_{{ "gate" if pr
 @triton.jit
 def {{ call.symbol }}__consumer({{ (call.pipeline_consumer_parameters + (call.signature,) + (('_prefetch_progress',) if call.bounded_prefetch | default(false) else ())) | join(', ') }}):
 {% if call.no_shared_trace | default(false) %}
-    {{ call.symbol }}__role_stamp(workspace,0,0)
+    {{ call.symbol }}__role_stamp({{ call.pool_arguments.workspace }},0,0)
 {% endif %}
 {% if call.cross_layers | default(0) %}
     _group_epoch = tl.full((),0,tl.int32)
@@ -985,7 +985,7 @@ def {{ call.symbol }}__consumer({{ (call.pipeline_consumer_parameters + (call.si
 {% filter indent(4, true) %}
 {% if call.cross_layers | default(0) %}
 {% if call.cross_trace %}
-    _TRACE = {{ "_prefetch_progress" if call.cross_lookahead_rows | default(0) or call.no_shared_staging | default(false) else "workspace + " ~ call.cross_trace_base }}
+    _TRACE = {{ "_prefetch_progress" if call.cross_lookahead_rows | default(0) or call.no_shared_staging | default(false) else call.pool_arguments.workspace ~ " + " ~ call.cross_trace_base }}
 {% endif %}
 {% endif %}
     tl.inline_asm_elementwise('{% if not call.no_shared_staging | default(false) %}setmaxnreg.dec.sync.aligned.u32 32; {% endif %}bar.sync {{ 0 if call.no_shared_staging | default(false) else 3 }},128; mov.u32 $0,0;',constraints='=r',args=[],dtype=tl.int32,is_pure=False,pack=1)
@@ -2058,6 +2058,6 @@ def {{ call.symbol }}__consumer({{ (call.pipeline_consumer_parameters + (call.si
 {% endif %}
 {% endif %}
 {% if call.no_shared_trace | default(false) %}
-    {{ call.symbol }}__role_stamp(workspace,0,1)
+    {{ call.symbol }}__role_stamp({{ call.pool_arguments.workspace }},0,1)
 {% endif %}
 {% endfor %}

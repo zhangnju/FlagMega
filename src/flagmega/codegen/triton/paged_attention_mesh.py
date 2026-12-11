@@ -32,7 +32,9 @@ def _workspace_view(binding, dtype, lanes, count):
     abi = binding["abi"]
     itemsize = 4 if dtype == "float32" else 2
     start = abi["pool_byte_offset"]
-    _require(binding["runtime_argument"] == "workspace" and abi["memory_sharing_scope"] == "chip"
+    # The pool is identified by its storage; the argument spelling is whatever runtime binding assigned.
+    _require(isinstance(binding["runtime_argument"], str) and binding["runtime_argument"]
+             and abi["memory_sharing_scope"] == "chip"
              and abi["storage"] == "workspace" and not abi.get("pool_scope_stride_bytes")
              and "view_byte_offset" not in abi and abi["scalar_dtype"] == dtype
              and abi["scalar_itemsize"] == itemsize and abi["scalar_lane_count"] == lanes

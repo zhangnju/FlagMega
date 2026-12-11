@@ -88,18 +88,20 @@ def fuse_programs(module, result):
             if e.get('symbol','').startswith(gc['symbol']):e['arguments']+=', '+', '.join(extra)
     # CHIP backing follows each typed binding; native extension reserves a
     # disjoint YQ/ready/queue/XQ/row-counter bank per layer.
+    workspace=gc.get('pool_arguments',{}).get('workspace')
+    if workspace is None:raise CodegenError('cross stream needs typed workspace pool')
     for i,l in enumerate(layers):
-        yq=f'(workspace + {32768+i*32768})'
+        yq=f'({workspace} + {32768+i*32768})'
         l['q8_pointers'][1]=yq;l['down_pointers'][0]=yq
-        if i:l['glu_pointers'][0]=f'(workspace + {32768+(i-1)*32768+21776})'
+        if i:l['glu_pointers'][0]=f'({workspace} + {32768+(i-1)*32768+21776})'
     g['pipeline_schedule']['producer_registers']=32 if gc.get('no_shared_staging') else 24
     g['pipeline_schedule']['producer_warps']=1 if gc.get('no_shared_staging') else 4
     gc['padding_prefetch']=False
     gc['cross_worker_warps']=1 if gc.get('no_shared_staging') else 4
     gc['transport_copy_tiles']=((0,128),(128,32),(160,8),(168,8))
     gc.update(cross_trace_diagnostics=os.environ.get('CROSS_TRACE_DIAGNOSTICS')=='1',cross_lookahead_rows=int(os.environ.get('CROSS_LOOKAHEAD_ROWS','0')),producer_registers=g['pipeline_schedule']['producer_registers'],cross_prefetch_registers=int(os.environ.get('CROSS_PREFETCH_REGISTERS','24')),cross_layers=n,cross_layer_pointers=layers,cross_trace=os.environ.get('CROSS_TRACE')=='1',cross_prefetch_rows=int(os.environ.get('CROSS_PREFETCH_ROWS','4')),q8_boundary_trace=False)
-    # workspace is the typed pool root in this fixed ABI, verified below.
-    if 'workspace' not in gc['signature'].split(', '):raise CodegenError('cross stream needs typed workspace pool')
+    # The workspace pool is the typed pool root in this fixed ABI, under the name runtime binding gave it; verified below.
+    if workspace not in gc['signature'].split(', '):raise CodegenError('cross stream needs typed workspace pool')
     table_base=32768+n*32768
     trace_base=table_base+256
     if not gc.get('no_shared_staging'):

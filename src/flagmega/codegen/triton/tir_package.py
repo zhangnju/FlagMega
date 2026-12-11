@@ -221,6 +221,13 @@ def describe_tir_package(
             ]
             call["signature"] = ", ".join(call["arguments"])
 
+    # Templates and validators that read a pool by its storage ask for the name runtime
+    # binding gave it, since a user argument spelled like the storage may have moved it.
+    for function_name, function_calls in encoded_calls.items():
+        pool_names = {str(pool["storage"]): str(pool["name"]) for pool in bindings[function_name]["pools"]}
+        for call in function_calls:
+            call["pool_arguments"] = {
+                storage: name for storage, name in pool_names.items() if name in call["arguments"]}
     root_binding = bindings[module.entry]
     replicated_block_runtime_pool = any(
         int(pool.get("scope_count", 1)) > 1
@@ -422,6 +429,7 @@ def describe_tir_package(
         "signature_arguments": [
             name for name in signature
         ],
+        "pool_arguments": {str(pool["storage"]): str(pool["name"]) for pool in root_binding["pools"]},
         "typed_signature_arguments": typed_signature_arguments,
         "signature": typed_signature,
         "scalar_arguments": list(scalar_arguments),
