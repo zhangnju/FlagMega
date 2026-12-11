@@ -480,3 +480,64 @@ def test_cpp_names_that_differ_only_in_case_are_not_shared_across_dtypes(tmp_pat
 @pytest.mark.parametrize("seed", [5135, 5046, 5171, 5186, 5063, 1, 2, 3])
 def test_cpp_argument_names_keep_one_type_for_adversarial_names(tmp_path, seed):
     _assert_one_type_per_cpp_name(tmp_path, _random_names_graph(seed))
+
+
+_NATIVE_NAMES = ("tl", "Tl", "tle", "argument_tl", "Argument_tl", "argument_tl_1", "workspace", "Workspace",
+                 "workspace_1", "workspace_2", "rdata", "block_local_data", "device_dptr", "shard_x", "loop_iv", "x",
+                 "X", "x_1", "float", "new", "ftt_source", "a-b", "a_b", "y", "Y", "d", "a_vectorized_compute")
+
+
+def _random_native_program_graph(seed):
+    """Reusable layers whose operators run on different execution meshes, so the C++ backend emits native programs.
+
+    Formals, caller inputs and operator names are all drawn from `_NATIVE_NAMES`: an operator's name becomes a
+    runtime argument of its program just like a formal does.
+    """
+    import random
+
+    from flagmega.ir.ops.core import construction_scope
+
+    rng = random.Random(seed)
+    pool = list(_NATIVE_NAMES)
+    rng.shuffle(pool)
+    take = iter(pool)
+    extra = iter(f"n{index}" for index in range(100))
+
+    def name():
+        return next(take, None) or next(extra)
+
+    builder = fm.IRBuilder(dialect="high_level", stage="imported")
+    meshes = ((8, 16), "*", (4, 16))
+    layers = []
+    for layer in range(rng.randint(1, 2)):
+        ty = fm.tensor_type(rng.choice(("float32", "int32")), (4096, ))
+        x, y = (builder.var(n, ty, id=n) for n in (name(), name()))
+        with construction_scope(builder):
+            current = x
+            for step in range(rng.randint(2, 3)):
+                current = fm.F.math.add(current, y, name=name(), metadata={"execution_mesh": meshes[step % 3]})
+        builder.function(f"layer{layer}", (x, y), (current, ), attrs={"reusable": True})
+        layers.append((f"layer{layer}", ty))
+    inputs, outputs = [], []
+    for callee, ty in layers:
+        value, increment = (builder.var(n, ty, id=n) for n in (name(), name()))
+        inputs += [value, increment]
+        current = value
+        for repeat in range(rng.randint(1, 2)):
+            current = builder.call("builtin.call", (current, increment), ty, id=f"{callee}_call{repeat}",
+                                   attrs={"callee": callee})
+        outputs.append(current)
+    builder.function("main", tuple(inputs), tuple(outputs))
+    return builder.build(entry="main")
+
+
+# 9003, 9004 and 9006 failed before the package-wide allocation; the rest are ordinary draws.
+@pytest.mark.parametrize("seed", [9003, 9004, 9006, 0, 1, 2])
+def test_cpp_native_program_argument_names_keep_one_type(tmp_path, seed, monkeypatch):
+    from flagmega.codegen.cpp import programs
+
+    native = []
+    describe = programs.describe_cpp_programs
+    monkeypatch.setattr(programs, "describe_cpp_programs", lambda *a, **k: native.append(1) or describe(*a, **k))
+    _assert_one_type_per_cpp_name(tmp_path, _random_native_program_graph(seed))
+    assert native, "the graph no longer reaches the native program path"
