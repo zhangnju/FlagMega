@@ -324,5 +324,41 @@ class AmdGfx1201Machine(_AmdRdnaMachine):
     def __init__(self, capability: AmdCapability | None = None, *, implementation_model=None) -> None:
         super().__init__(capability or gfx1201_capability(), implementation_model=implementation_model)
 
+    def triton_implementation_model(self, supplied=None):
+        if supplied is not None or self._implementation_model is not None:
+            return super().triton_implementation_model(supplied=supplied)
+        # Resolve the plain default first (supplied=None) so the base class's
+        # "no explicit model" invariants still apply: the GDN tile_state RDNA
+        # override (_RDNA_PARAMETERS) and forcing use_cost_model=True. Unlike
+        # gfx1151, gfx1201's extra catalog is layered on top of that result
+        # instead of being threaded through `supplied`, which would otherwise
+        # look like an externally supplied model and silently skip both.
+        model = super().triton_implementation_model(supplied=None)
+        extra_model = default_tir_backend().catalog("amd-gfx1201")
+        existing_ids = {impl.id for impl in model.implementations}
+        new_implementations = tuple(
+            impl for impl in extra_model.implementations
+            # `model` already dropped the NVIDIA-only threaded FMA template; an
+            # id-only diff against `model` would otherwise re-add it, since
+            # gfx1201_catalog() builds its own, unfiltered portable base.
+            if impl.id not in existing_ids and impl.variant != "packed_k_major_threaded_fma"
+        )
+        capped = tuple(
+            replace(impl, parameters={**impl.parameters, "compute_num_warps": self._COOPERATIVE_MAX_WARPS})
+            if (impl.parameters.get("compute_num_warps") or 0) > self._COOPERATIVE_MAX_WARPS else impl
+            for impl in new_implementations
+        )
+        preferences = dict(model.preferences)
+        for family, ids in extra_model.preferences.items():
+            preferences[family] = tuple(dict.fromkeys((*preferences.get(family, ()), *ids)))
+        # Re-snapshot `_cost_model_preferences` to the merged preferences so
+        # __post_init__ treats this as the first establishment of the cost-model
+        # baseline rather than a caller edit that disables use_cost_model (see
+        # TritonImplementationModel.__post_init__).
+        return replace(
+            model, implementations=(*model.implementations, *capped), preferences=preferences,
+            _cost_model_preferences=None,
+        )
+
 
 __all__ = ["AmdGfx1100Machine", "AmdGfx1151Machine", "AmdGfx1201Machine"]

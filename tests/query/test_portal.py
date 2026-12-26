@@ -18,10 +18,10 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_catalog_matches_all_runnable_examples():
     catalog = load_example_catalog(ROOT, {})
     directories = sorted(path.parent for path in (ROOT / "examples").glob("*/*/README.md"))
-    assert len(directories) == len(catalog) == 15
+    assert len(directories) == len(catalog) == 16
     assert {entry["directory"] for entry in catalog} == set(directories)
-    assert len({entry["id"] for entry in catalog}) == 15
-    assert len({entry["flagrelease"]["release_id"] for entry in catalog}) == 15
+    assert len({entry["id"] for entry in catalog}) == 16
+    assert len({entry["flagrelease"]["release_id"] for entry in catalog}) == 16
     for entry in catalog:
         directory = entry["directory"]
         readme = (directory / "README.md").read_text()

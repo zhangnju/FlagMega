@@ -1,0 +1,36 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen4-35b-a3b-amd-r9700-q4_k_m",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "family": "qwen4",
+    "task": "llm-decode",
+    "checkpoint": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+  },
+  "hardware": {
+    "vendor": "AMD",
+    "device": "AMD Radeon AI PRO R9700 32GB (ECC enabled)",
+    "target": "amd-gfx1201",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "Q4_K_M",
+    "format": "GGUF"
+  },
+  "backend": "triton-tle",
+  "performance": null,
+  "commands": {
+    "setup": "git clone https://github.com/flagos-ai/FlagTree.git\ngit -C FlagTree checkout \"$(cat ci/flagtree-ref.txt)\"\npython -m pip install -r FlagTree/python/requirements.txt\nexport FLAGTREE_BACKEND=amd\npython -m pip install ./FlagTree\npython -m pip install -e '.[gguf]'\nflagmega --help",
+    "compile": "CHECKPOINT=/path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf\nWORK_DIR=examples/04-qwen4-35b-a3b/amd-r9700-q4_k_m\n\npython \"$WORK_DIR/compile.py\" \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --decisions none \\\n  --output \"$WORK_DIR/.local/artifact\"",
+    "run": "python \"$WORK_DIR/numerics.py\" perplexity \"$WORK_DIR/.local/artifact\" \\\n  --prompts \"$WORK_DIR/prompts.json\" \\\n  --baseline-artifact \"$WORK_DIR/.local/artifact\" \\\n  --device cuda:0 \\\n  --output \"$WORK_DIR/.local/perplexity.json\"\n\npython \"$WORK_DIR/benchmark.py\" \"$WORK_DIR/.local/artifact\" \\\n  --prompts \"$WORK_DIR/prompts.json\" \\\n  --device cuda:0 \\\n  --runs 3 \\\n  --output \"$WORK_DIR/.local/benchmark.json\""
+  },
+  "figures": [],
+  "published_artifact": null,
+  "flagrelease": {
+    "release_id": "qwen4-35b-a3b-amd-gfx1201-q4-k-m",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}
